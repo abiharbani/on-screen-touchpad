@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""On-Screen Touchpad device helper.
+
+Bridges the physical touchscreen and a synthetic mouse so that, while the pad is
+active, the compositor only ever sees a real mouse — never the touchscreen.
+This is THE fix for cursor flicker / sporadic clicks / input-wedge: those all
+came from the touchscreen and an injected pointer fighting on one seat. We take
+the touchscreen away from the compositor with EVIOCGRAB.
+
+Responsibilities:
+  * Own a /dev/uinput virtual mouse (relative motion, L/R buttons, wheel).
+  * Auto-detect the multitouch touchscreen; while "grabbed", EVIOCGRAB it so
+    the compositor gets no touch, and forward touch state to the extension.
+  * Gesture recognition, hit-testing and panel logic live in the EXTENSION,
+    which knows the on-screen geometry; this helper is just device I/O.
+
+Protocol (newline-delimited ASCII):
+  extension -> helper (stdin):
+    GRAB 1 | GRAB 0     grab / release the touchscreen
+    M <dx> <dy>         inject relative motion
+    B <L|R> <0|1>       button down(1)/up(0)  (down auto-nudges to wake focus)
+    W <h> <v>           wheel: horizontal + vertical ticks (signed)
+  helper -> extension (stdout):
+    R <minx> <maxx> <miny> <maxy>   touchscreen ABS ranges (once, at startup)
+    T <nfingers> <x> <y>            touch state per report while grabbed
+                                    (x,y = primary finger, device units)
+
+Closing stdin (extension disable / gnome-shell exit) => EOF => release grab,
+destroy the mouse, exit. Standard library only.
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+
+import fcntl
+import glob
+import os
+import select
+import struct
+import sys
+import time
+
+# Hold a higher finger count this long before honoring a decrease, to ride out
+# the touchscreen momentarily dropping a finger's MT slot during movement (it
+# has no BTN_TOOL_* count events, so slot tracking is the only source). A drop
+# all the way to zero (lift) is always honored immediately so taps stay snappy.
+FINGER_DEBOUNCE_S = 0.09
+
+
+def _IOC(d, t, nr, size):
+    return (d << 30) | (ord(t) << 8) | (nr << 0) | (size << 16)
+
+
+def _IO(t, nr):
+    return _IOC(0, t, nr, 0)
+
+
+def _IOW(t, nr, size):
+    return _IOC(1, t, nr, size)
+
+
+def _IOR(t, nr, size):
+    return _IOC(2, t, nr, size)
+
+
+EVIOCGRAB = _IOW('E', 0x90, 4)
+
+
+def EVIOCGBIT(ev, length):
+    return _IOC(2, 'E', 0x20 + ev, length)
+
+
+def EVIOCGABS(ab):
+    return _IOR('E', 0x40 + ab, 24)                 # struct input_absinfo
+
+
+UI_SET_EVBIT = _IOW('U', 100, 4)
+UI_SET_KEYBIT = _IOW('U', 101, 4)
+UI_SET_RELBIT = _IOW('U', 102, 4)
+UI_DEV_SETUP = _IOW('U', 3, 92)
+UI_DEV_CREATE = _IO('U', 1)
+UI_DEV_DESTROY = _IO('U', 2)
+
+EV_SYN, EV_KEY, EV_ABS, EV_REL = 0x00, 0x01, 0x03, 0x02
+SYN_REPORT = 0
+REL_X, REL_Y, REL_WHEEL, REL_HWHEEL = 0x00, 0x01, 0x08, 0x06
+BTN_LEFT, BTN_RIGHT = 0x110, 0x111
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2f, 0x35, 0x36, 0x39
+BUS_USB = 0x03
+_EVENT = struct.Struct('@llHHi')                    # input_event, 24 bytes
+
+
+def find_touchscreen():
+    """First evdev node advertising ABS_MT_POSITION_X (a multitouch screen)."""
+    for path in sorted(glob.glob('/dev/input/event*')):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            buf = bytearray(8)                        # ABS_MAX(63)+1 bits
+            fcntl.ioctl(fd, EVIOCGBIT(EV_ABS, len(buf)), buf)
+            if buf[ABS_MT_POSITION_X // 8] & (1 << (ABS_MT_POSITION_X % 8)):
+                return path
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return None
+
+
+def abs_range(fd, code):
+    ai = bytearray(24)
+    fcntl.ioctl(fd, EVIOCGABS(code), ai)
+    _, mn, mx = struct.unpack('@iii', bytes(ai[:12]))
+    return mn, mx
+
+
+class Mouse:
+    def __init__(self):
+        self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
+        for ev in (EV_KEY, EV_REL):
+            fcntl.ioctl(self.fd, UI_SET_EVBIT, ev)
+        for key in (BTN_LEFT, BTN_RIGHT):
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, key)
+        for rel in (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL):
+            fcntl.ioctl(self.fd, UI_SET_RELBIT, rel)
+        setup = struct.pack('@HHHH', BUS_USB, 0x1234, 0x5678, 1)
+        setup += b'On-Screen Touchpad'.ljust(80, b'\x00')
+        setup += struct.pack('@I', 0)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+
+    def _emit(self, t, c, v):
+        os.write(self.fd, _EVENT.pack(0, 0, t, c, v))
+
+    def _syn(self):
+        self._emit(EV_SYN, SYN_REPORT, 0)
+
+    def _nudge(self):
+        # Net-zero motion wakes pointer focus at the cursor before a press.
+        self._emit(EV_REL, REL_X, 1)
+        self._syn()
+        self._emit(EV_REL, REL_X, -1)
+        self._syn()
+
+    def move(self, dx, dy):
+        if dx:
+            self._emit(EV_REL, REL_X, dx)
+        if dy:
+            self._emit(EV_REL, REL_Y, dy)
+        self._syn()
+
+    def button(self, code, down):
+        if down:
+            self._nudge()
+        self._emit(EV_KEY, code, 1 if down else 0)
+        self._syn()
+
+    def wheel(self, h, v):
+        if h:
+            self._emit(EV_REL, REL_HWHEEL, h)
+        if v:
+            self._emit(EV_REL, REL_WHEEL, v)
+        if h or v:
+            self._syn()
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        os.close(self.fd)
+
+
+def main():
+    ts = find_touchscreen()
+    if not ts:
+        sys.stderr.write('onscreen-touchpad-helper: no multitouch touchscreen found\n')
+        return 1
+    try:
+        tfd = os.open(ts, os.O_RDWR)
+    except OSError as e:
+        sys.stderr.write(f'onscreen-touchpad-helper: cannot open {ts}: {e}\n')
+        return 1
+
+    minx, maxx = abs_range(tfd, ABS_MT_POSITION_X)
+    miny, maxy = abs_range(tfd, ABS_MT_POSITION_Y)
+
+    try:
+        mouse = Mouse()
+    except OSError as e:
+        sys.stderr.write(f'onscreen-touchpad-helper: cannot open /dev/uinput: {e}\n')
+        os.close(tfd)
+        return 1
+
+    os.write(1, f'R {minx} {maxx} {miny} {maxy}\n'.encode())
+
+    grabbed = False
+    slots = {}
+    cur_slot = 0
+    last_emit = None
+    reported = 0          # debounced finger count
+    low_since = None      # when raw count first dropped below reported
+    stdin_buf = b''
+
+    def out(line):
+        os.write(1, line.encode())
+
+    def handle_command(line):
+        nonlocal grabbed, slots, cur_slot, last_emit, reported, low_since
+        parts = line.split()
+        if not parts:
+            return
+        cmd = parts[0]
+        try:
+            if cmd == 'GRAB' and len(parts) == 2:
+                want = parts[1] == '1'
+                if want and not grabbed:
+                    fcntl.ioctl(tfd, EVIOCGRAB, 1)
+                    grabbed = True
+                    slots = {}
+                    cur_slot = 0
+                    last_emit = None
+                    reported = 0
+                    low_since = None
+                elif not want and grabbed:
+                    fcntl.ioctl(tfd, EVIOCGRAB, 0)
+                    grabbed = False
+            elif cmd == 'M' and len(parts) == 3:
+                mouse.move(int(parts[1]), int(parts[2]))
+            elif cmd == 'B' and len(parts) == 3:
+                mouse.button(BTN_RIGHT if parts[1] == 'R' else BTN_LEFT, parts[2] == '1')
+            elif cmd == 'W' and len(parts) == 3:
+                mouse.wheel(int(parts[1]), int(parts[2]))   # H (horizontal), V (vertical)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        while True:
+            r, _, _ = select.select([0, tfd], [], [])
+            if 0 in r:
+                chunk = os.read(0, 4096)
+                if not chunk:
+                    break                             # stdin EOF: parent gone
+                stdin_buf += chunk
+                while b'\n' in stdin_buf:
+                    line, stdin_buf = stdin_buf.split(b'\n', 1)
+                    handle_command(line.decode('ascii', 'ignore'))
+            if tfd in r:
+                data = os.read(tfd, _EVENT.size * 256)
+                for off in range(0, len(data), _EVENT.size):
+                    _, _, etype, code, value = _EVENT.unpack_from(data, off)
+                    if etype == EV_ABS:
+                        if code == ABS_MT_SLOT:
+                            cur_slot = value
+                        elif code == ABS_MT_TRACKING_ID:
+                            if value == -1:
+                                slots.pop(cur_slot, None)
+                            else:
+                                slots.setdefault(cur_slot, [0, 0])
+                        elif code == ABS_MT_POSITION_X:
+                            slots.setdefault(cur_slot, [0, 0])[0] = value
+                        elif code == ABS_MT_POSITION_Y:
+                            slots.setdefault(cur_slot, [0, 0])[1] = value
+                    elif etype == EV_SYN and code == SYN_REPORT and grabbed:
+                        raw = len(slots)
+                        now = time.monotonic()
+                        # Debounce: honor increases and lift-to-zero immediately;
+                        # hold a decrease to >=1 briefly to ride out slot flicker.
+                        if raw == 0 or raw >= reported:
+                            reported = raw
+                            low_since = None
+                        else:
+                            if low_since is None:
+                                low_since = now
+                            if now - low_since >= FINGER_DEBOUNCE_S:
+                                reported = raw
+                                low_since = None
+                        if slots:
+                            x, y = slots[sorted(slots)[0]]
+                        elif last_emit is not None:
+                            x, y = last_emit[1], last_emit[2]
+                        else:
+                            x, y = 0, 0
+                        state = (reported, x, y)
+                        if state != last_emit:
+                            out(f'T {reported} {x} {y}\n')
+                            last_emit = state
+    finally:
+        try:
+            if grabbed:
+                fcntl.ioctl(tfd, EVIOCGRAB, 0)
+        except OSError:
+            pass
+        os.close(tfd)
+        mouse.close()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

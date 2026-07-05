@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.onscreen-touchpad"
+          path="/org/gnome/shell/extensions/onscreen-touchpad/">
+
+    <!-- Layout: size as a percentage of the base size, per orientation. -->
+    <key name="landscape-width-percent" type="i">
+      <default>120</default>
+      <range min="25" max="300"/>
+      <summary>Landscape width (%)</summary>
+    </key>
+    <key name="landscape-height-percent" type="i">
+      <default>140</default>
+      <range min="25" max="300"/>
+      <summary>Landscape height (%)</summary>
+    </key>
+    <key name="portrait-width-percent" type="i">
+      <default>100</default>
+      <range min="25" max="300"/>
+      <summary>Portrait width (%)</summary>
+    </key>
+    <key name="portrait-height-percent" type="i">
+      <default>130</default>
+      <range min="25" max="300"/>
+      <summary>Portrait height (%)</summary>
+    </key>
+
+    <!-- Behavior -->
+    <key name="double-tap-drag-ms" type="i">
+      <default>350</default>
+      <range min="100" max="1500"/>
+      <summary>Double-tap-to-drag delay (ms)</summary>
+    </key>
+    <key name="two-finger-right-click" type="b">
+      <default>false</default>
+      <summary>Two-finger tap = right click</summary>
+    </key>
+
+    <!-- Pointer -->
+    <key name="pointer-speed" type="d">
+      <default>3.0</default>
+      <range min="0.5" max="10.0"/>
+      <summary>Pointer speed</summary>
+    </key>
+
+    <!-- Scroll -->
+    <key name="scroll-step-px" type="i">
+      <default>20</default>
+      <range min="5" max="100"/>
+      <summary>Scroll step (px per wheel tick)</summary>
+    </key>
+    <key name="natural-scroll-vertical" type="b">
+      <default>false</default>
+      <summary>Natural (reversed) vertical scroll</summary>
+    </key>
+    <key name="natural-scroll-horizontal" type="b">
+      <default>false</default>
+      <summary>Natural (reversed) horizontal scroll</summary>
+    </key>
+
+  </schema>
+</schemalist>
