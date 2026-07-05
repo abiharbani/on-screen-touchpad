@@ -1,0 +1,8 @@
+{
+    "uuid": "onscreen-touchpad@aharbani.github.io",
+    "name": "On-Screen Touchpad",
+    "description": "An on-screen touchpad with left/right mouse buttons for touchscreen devices — e.g. driving Wine apps that need a real mouse. Runs as GNOME Shell chrome (always on top, like the on-screen keyboard) and injects genuine pointer input through a small uinput helper, so the cursor stays visible and clicks/drags land like a physical mouse. Toggle it from the top-bar icon.",
+    "shell-version": ["50"],
+    "settings-schema": "org.gnome.shell.extensions.onscreen-touchpad",
+    "version": 1
+}
